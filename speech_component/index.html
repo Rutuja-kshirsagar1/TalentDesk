@@ -1,0 +1,115 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><style>
+body{margin:0;font-family:"Source Sans Pro",system-ui,sans-serif;color:#1F2F2D;background:transparent}
+.row{display:flex;gap:8px;align-items:center;margin-bottom:8px;flex-wrap:wrap}
+button{border:0;border-radius:999px;padding:9px 20px;font-weight:600;font-size:15px;cursor:pointer;
+  background:#FF6845;color:#2A120B;transition:.2s}
+button:hover{transform:translateY(-2px);box-shadow:0 8px 18px #ff684566}
+button.on{background:#17645F;color:#F3EEE8}
+button.ghost{background:#FFFCF8;color:#17645F;border:1px solid #17645F;padding:8px 14px}
+select{padding:8px;border-radius:10px;border:1px solid #17645F;background:#FFFCF8;color:#17645F}
+#meter{height:8px;background:#e4ddd3;border-radius:9px;overflow:hidden;margin-bottom:8px}
+#lvl{height:100%;width:0;background:#FF6845;transition:width .1s}
+#box{min-height:70px;max-height:100px;overflow:auto;background:#FFFCF8;border:2px solid #17645F;
+  border-radius:14px;padding:10px 14px;font-size:16px;line-height:1.5}
+#interim{color:#8a8f8e;font-style:italic}
+#msg{font-size:13px;color:#17645F;margin-top:6px;min-height:18px}
+#msg.err{color:#b23b1c}
+</style></head><body>
+<div class="row">
+  <button id="go">Start speaking</button>
+  <select id="mode"><option value="live">Live (browser speech)</option>
+    <option value="chunk">Reliable (Groq, about 6 s delay)</option></select>
+  <select id="lang"><option value="en-IN">English (India)</option>
+    <option value="en-US">English (US)</option><option value="en-GB">English (UK)</option></select>
+  <button class="ghost" id="clear">Clear</button>
+</div>
+<div id="meter"><div id="lvl"></div></div>
+<div id="box"><span id="final">Press Start. The bar above moves when your voice is heard.</span><span id="interim"></span></div>
+<div id="msg"></div>
+<script>
+const $ = id => document.getElementById(id);
+const post = (type, data) => window.parent.postMessage(Object.assign({isStreamlitMessage: true, type}, data), "*");
+post("streamlit:componentReady", {apiVersion: 1});
+post("streamlit:setFrameHeight", {height: 235});
+const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+let rec, stream, ctx, timer, running = false, shown = "", n = 0, peak = 0;
+function msg(t, err) { $("msg").textContent = t; $("msg").className = err ? "err" : ""; }
+function paint(interim) {
+  $("final").textContent = shown || (running ? "Listening..." : "Press Start. The bar above moves when your voice is heard.");
+  $("interim").textContent = interim ? " " + interim : "";
+  $("box").scrollTop = $("box").scrollHeight;
+}
+function ui() { $("go").textContent = running ? "Stop" : "Start speaking"; $("go").className = running ? "on" : ""; }
+function startMeter() {
+  ctx = new (window.AudioContext || window.webkitAudioContext)();
+  const an = ctx.createAnalyser(); an.fftSize = 512;
+  ctx.createMediaStreamSource(stream).connect(an);
+  const buf = new Uint8Array(an.fftSize);
+  timer = setInterval(() => {
+    an.getByteTimeDomainData(buf);
+    let m = 0; for (const v of buf) m = Math.max(m, Math.abs(v - 128));
+    peak = Math.max(peak, m); $("lvl").style.width = Math.min(100, m * 2.5) + "%";
+  }, 80);
+}
+function startLive() {
+  rec = new SR(); rec.lang = $("lang").value; rec.continuous = true; rec.interimResults = true;
+  rec.onresult = e => {
+    let interim = "";
+    for (let i = e.resultIndex; i < e.results.length; i++) {
+      const t = e.results[i][0].transcript.trim();
+      if (e.results[i].isFinal) {
+        if (!t) continue;
+        shown += t + " "; msg("");
+        post("streamlit:setComponentValue", {value: {id: Date.now() + "-" + (++n), text: t}, dataType: "json"});
+      } else interim += " " + t;
+    }
+    paint(interim.trim());
+  };
+  rec.onerror = e => {
+    if (e.error === "not-allowed" || e.error === "service-not-allowed") { halt(); msg("Microphone blocked. Allow it from the lock icon in the address bar.", true); }
+    else if (e.error === "audio-capture") { halt(); msg("No microphone found. Check your device and Windows microphone settings.", true); }
+    else if (e.error === "network" || e.error === "language-not-supported") {
+      $("mode").value = "chunk"; msg("Live speech is not available here (" + e.error + "). Switched to Reliable mode.", true);
+      try { rec.stop(); } catch (_) {} startChunks();
+    } else if (e.error === "no-speech") msg("Nothing heard yet. If the bar is not moving, the wrong microphone may be selected.");
+  };
+  rec.onend = () => { if (running && $("mode").value === "live") { try { rec.start(); } catch (_) {} } };
+  rec.start();
+}
+function startChunks() {
+  if (!running) return;
+  const mr = new MediaRecorder(stream), parts = []; peak = 0;
+  mr.ondataavailable = e => parts.push(e.data);
+  mr.onstop = () => {
+    const blob = new Blob(parts, {type: mr.mimeType});
+    if (peak > 8 && blob.size > 2000) {
+      const r = new FileReader();
+      r.onload = () => {
+        post("streamlit:setComponentValue", {value: {id: Date.now() + "-" + (++n), audio: String(r.result).split(",")[1], mime: mr.mimeType}, dataType: "json"});
+        msg("Sent. The text appears in the Job description box.");
+      };
+      r.readAsDataURL(blob);
+    }
+    startChunks();
+  };
+  mr.start(); setTimeout(() => { if (mr.state === "recording") mr.stop(); }, 6000);
+}
+function halt() {
+  running = false; ui(); clearInterval(timer); $("lvl").style.width = "0";
+  if (rec) { rec.onend = null; try { rec.stop(); } catch (_) {} }
+  if (stream) stream.getTracks().forEach(t => t.stop());
+  if (ctx) ctx.close();
+  paint("");
+}
+async function start() {
+  msg("");
+  try { stream = await navigator.mediaDevices.getUserMedia({audio: true}); }
+  catch (e) { msg("Cannot use the microphone (" + e.name + "). Allow it from the lock icon in the address bar, and check Windows Settings > Privacy > Microphone.", true); return; }
+  startMeter(); running = true; ui(); paint("");
+  if ($("mode").value === "live" && SR) startLive();
+  else { if ($("mode").value === "live") { $("mode").value = "chunk"; msg("This browser has no live speech. Using Reliable mode.", true); } startChunks(); }
+}
+$("go").onclick = () => running ? halt() : start();
+$("clear").onclick = () => { shown = ""; paint(""); };
+</script></body></html>
